@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "otad"
+version = "0.1.0"
+description = "OT Network Anomaly Detection Dashboard (Mini -> Enterprise-hardened)"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "OTAD" }]
+dependencies = [
+  "pandas>=2.2.0",
+  "numpy>=1.26.0",
+  "scikit-learn>=1.4.0",
+  "streamlit>=1.32.0",
+  "plotly>=5.20.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "ruff>=0.6.0",
+]
+
+[tool.setuptools]
+packages = ["otad"]
+

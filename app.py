@@ -1,0 +1,395 @@
+from __future__ import annotations
+
+import io
+import logging
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+from otad.config import load_config
+from otad.data import SyntheticConfig, coerce_types, generate_synthetic_ot_traffic, normalize_columns
+from otad.features import build_feature_matrix
+from otad.logging_utils import setup_logging
+from otad.model import train_and_score
+from otad.security import User, bootstrap_admin_from_env, has_any_role
+from otad.storage import Storage
+from otad.validation import sanitize_for_model, validate_dataframe
+from otad.runs import dataset_fingerprint, prepare_run_dir, score_stats
+
+
+st.set_page_config(page_title="OT Anomaly Detector (Mini)", layout="wide")
+
+
+def _read_csv(uploaded_file, *, max_upload_mb: int) -> pd.DataFrame:
+    if getattr(uploaded_file, "size", None) is not None:
+        size_mb = float(uploaded_file.size) / (1024.0 * 1024.0)
+        if size_mb > float(max_upload_mb):
+            raise ValueError(f"File is {size_mb:.1f} MB which exceeds the limit ({int(max_upload_mb)} MB).")
+    raw = uploaded_file.read()
+    try:
+        return pd.read_csv(io.BytesIO(raw))
+    except UnicodeDecodeError:
+        return pd.read_csv(io.BytesIO(raw), encoding="latin-1")
+
+
+def _pretty_bool(x: bool) -> str:
+    return "Anomalous" if bool(x) else "Normal"
+
+
+def _get_session_user() -> User | None:
+    u = st.session_state.get("user")
+    if isinstance(u, User):
+        return u
+    return None
+
+
+def _logout() -> None:
+    st.session_state.pop("user", None)
+
+
+def _login_ui(storage: Storage) -> User | None:
+    st.sidebar.subheader("Login")
+    with st.sidebar.form("login_form", clear_on_submit=False):
+        username = st.text_input("Username", value="", placeholder="admin")
+        password = st.text_input("Password", value="", type="password")
+        submitted = st.form_submit_button("Sign in")
+        if submitted:
+            user = storage.authenticate(username.strip(), password)
+            if user is not None:
+                st.session_state["user"] = user
+                storage.audit("login_success", username=user.username, details={"roles": list(user.roles)})
+                logging.getLogger("otad.auth").info("login_success", extra={"username": user.username})
+                st.rerun()
+            else:
+                storage.audit("login_failed", username=username.strip(), details={})
+                logging.getLogger("otad.auth").warning("login_failed", extra={"username": username.strip()})
+                st.error("Invalid username or password.")
+    return _get_session_user()
+
+
+def _require_roles(required: list[str]) -> User:
+    user = _get_session_user()
+    if user is None:
+        _login_ui()
+        st.stop()
+    if not has_any_role(user, required):
+        st.error("You do not have permission to access this feature.")
+        st.stop()
+    return user
+
+
+@st.cache_data(show_spinner=False)
+def _sample_csv_bytes(seed: int = 42) -> bytes:
+    df = generate_synthetic_ot_traffic(SyntheticConfig(n_rows=2000, seed=int(seed), anomaly_rate=0.02))
+    # This is a sample input file, so keep only input-like columns (no injected label).
+    keep = [c for c in ["timestamp", "src_ip", "dst_ip", "src_port", "dst_port", "protocol", "packet_size"] if c in df.columns]
+    df = df[keep]
+    return df.to_csv(index=False).encode("utf-8")
+
+
+def main() -> None:
+    cfg = load_config()
+    setup_logging(cfg.log_dir, cfg.log_level)
+    storage = Storage(cfg.sqlite_path)
+    storage.init_db()
+    admin_user, admin_password = bootstrap_admin_from_env()
+    storage.ensure_user(admin_user.username, admin_password, admin_user.roles)
+
+    st.title("OT Network Anomaly Detection Dashboard (Mini)")
+    st.caption("Upload OT network logs (CSV) or generate synthetic traffic, then detect anomalies with unsupervised ML.")
+
+    with st.sidebar:
+        user = _get_session_user()
+        if user is None:
+            _login_ui(storage)
+            st.info("Sign in to use the dashboard.")
+            st.stop()
+        else:
+            st.write(f"Signed in as **{user.username}**")
+            st.caption("Roles: " + ", ".join(user.roles))
+            if st.button("Sign out"):
+                logging.getLogger("otad.auth").info("logout", extra={"username": user.username})
+                storage.audit("logout", username=user.username, details={})
+                _logout()
+                st.rerun()
+
+        st.subheader("Navigation")
+        page = st.selectbox("Page", ["New run", "Run history", "Admin"], index=0)
+
+        st.subheader("Data")
+        mode = st.radio("Source", ["Upload CSV", "Generate synthetic"], index=1, disabled=(page != "New run"))
+        st.download_button(
+            "Download sample CSV",
+            data=_sample_csv_bytes(),
+            file_name="sample_ot_traffic.csv",
+            mime="text/csv",
+            help="Download a ready-to-upload sample OT traffic CSV generated by this app.",
+        )
+
+        st.subheader("Model")
+        model_type = st.selectbox("Model", ["Isolation Forest", "One-Class SVM"], index=0, disabled=(page != "New run"))
+        contamination = st.slider(
+            "Expected anomaly rate (contamination)",
+            0.001,
+            0.2,
+            float(cfg.default_contamination),
+            step=0.001,
+            disabled=(page != "New run"),
+        )
+        ocsvm_nu = st.slider(
+            "One-Class SVM nu",
+            0.001,
+            0.2,
+            float(cfg.default_ocsvm_nu),
+            step=0.001,
+            disabled=(page != "New run"),
+        )
+
+        st.subheader("Display")
+        max_rows = st.slider("Max rows to show", 100, 5000, 1000, step=100, disabled=(page != "New run"))
+
+    if page == "Run history":
+        st.subheader("Run history")
+        runs = storage.list_runs(limit=200)
+        if not runs:
+            st.info("No runs yet. Create a new run first.")
+            return
+        st.dataframe(pd.DataFrame(runs), use_container_width=True)
+        selected = st.number_input("Open run id", min_value=1, value=int(runs[0]["id"]), step=1)
+        run = storage.get_run(int(selected))
+        if run is None:
+            st.error("Run not found.")
+            return
+        st.markdown("**Run details**")
+        st.json(
+            {
+                "id": run.id,
+                "created_at": run.created_at,
+                "created_by": run.created_by,
+                "source_type": run.source_type,
+                "dataset_name": run.dataset_name,
+                "dataset_hash": run.dataset_hash,
+                "n_rows": run.n_rows,
+                "model_type": run.model_type,
+                "params": run.params,
+                "threshold": run.threshold,
+                "anomaly_count": run.anomaly_count,
+                "anomaly_rate": run.anomaly_rate,
+            }
+        )
+        artifacts = storage.list_artifacts(run.id)
+        if artifacts:
+            st.markdown("**Artifacts**")
+            st.dataframe(pd.DataFrame(artifacts), use_container_width=True)
+            for a in artifacts:
+                if a["kind"] != "scored_csv":
+                    continue
+                p = Path(a["path"])
+                try:
+                    st.download_button(
+                        f"Download {a['kind']} (artifact {a['id']})",
+                        data=p.read_bytes(),
+                        file_name=p.name,
+                        mime="text/csv",
+                    )
+                except Exception as e:
+                    st.warning(f"Could not read artifact: {p} ({e})")
+        return
+
+    if page == "Admin":
+        _require_roles(["Admin"])
+        st.subheader("Admin")
+        st.markdown("**Users**")
+        st.dataframe(pd.DataFrame(storage.list_users()), use_container_width=True)
+        st.markdown("**Create user**")
+        with st.form("create_user"):
+            nu = st.text_input("Username")
+            npw = st.text_input("Password", type="password")
+            roles = st.multiselect("Roles", ["Admin", "Analyst", "Viewer"], default=["Analyst"])
+            ok = st.form_submit_button("Create")
+            if ok:
+                storage.ensure_user(nu, npw, roles)
+                st.success("User created.")
+                st.rerun()
+        st.markdown("**Recent audit events**")
+        with storage.connect() as conn:
+            rows = conn.execute(
+                "SELECT ts, username, action, details_json FROM audit_events ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+        st.dataframe(pd.DataFrame([dict(r) for r in rows]), use_container_width=True)
+        return
+
+    # --- New run page ---
+    df: pd.DataFrame | None = None
+    dataset_name: str | None = None
+    source_type: str = "upload"
+
+    if mode == "Upload CSV":
+        uploaded = st.file_uploader("Upload a CSV file", type=["csv"])
+        if uploaded is not None:
+            try:
+                df = _read_csv(uploaded, max_upload_mb=cfg.max_upload_mb)
+                dataset_name = getattr(uploaded, "name", None)
+                source_type = "upload"
+            except Exception as e:
+                logging.getLogger("otad.ingest").warning("upload_read_failed", extra={"error": str(e)})
+                storage.audit("upload_read_failed", username=user.username, details={"error": str(e)})
+                st.error(str(e))
+                st.stop()
+    else:
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            n_rows = st.number_input("Rows", min_value=200, max_value=200_000, value=5000, step=500)
+        with c2:
+            seed = st.number_input("Seed", min_value=0, max_value=1_000_000, value=42, step=1)
+        with c3:
+            injected = st.slider("Injected anomaly rate (synthetic)", 0.0, 0.2, 0.02, step=0.005)
+
+        df = generate_synthetic_ot_traffic(
+            SyntheticConfig(n_rows=int(n_rows), seed=int(seed), anomaly_rate=float(injected))
+        )
+        dataset_name = f"synthetic(n={int(n_rows)},seed={int(seed)},anom={float(injected)})"
+        source_type = "synthetic"
+
+    if df is None:
+        st.info("Upload a CSV or generate synthetic data to begin.")
+        return
+
+    df = normalize_columns(df)
+    df = coerce_types(df)
+    df = sanitize_for_model(df)
+
+    st.subheader("Preview")
+    st.dataframe(df.head(50), use_container_width=True)
+
+    validation = validate_dataframe(df, max_rows_hard_limit=cfg.max_rows_hard_limit)
+    if validation.warnings:
+        with st.expander("Data warnings"):
+            for w in validation.warnings:
+                st.warning(w)
+    with st.expander("Data quality report"):
+        st.json(validation.quality)
+    if not validation.ok:
+        for e in validation.errors:
+            st.error(e)
+        st.stop()
+
+    X, enriched = build_feature_matrix(df)
+
+    human_model_type = model_type
+    internal_model_type = "isolation_forest" if model_type == "Isolation Forest" else "one_class_svm"
+
+    with st.spinner("Training model and scoring anomalies..."):
+        model, result = train_and_score(
+            X,
+            model_type=internal_model_type,
+            contamination=float(contamination),
+            ocsvm_nu=float(ocsvm_nu),
+        )
+
+    scored = enriched.copy()
+    scored["anomaly_score"] = result.scores.astype("float64")
+    scored["is_anomaly"] = result.is_anomaly.astype(bool)
+    scored["classification"] = scored["is_anomaly"].map(_pretty_bool)
+
+    fp = dataset_fingerprint(df)
+    params = {
+        "model_type": internal_model_type,
+        "contamination": float(contamination),
+        "ocsvm_nu": float(ocsvm_nu),
+    }
+    stats = score_stats(result.scores)
+    run_id = storage.create_run(
+        created_by=user.username,
+        source_type=source_type,
+        dataset_name=dataset_name,
+        dataset_hash=fp,
+        n_rows=len(df),
+        model_type=result.model_name,
+        params=params,
+        threshold=float(result.threshold),
+        anomaly_count=int(scored["is_anomaly"].sum()),
+        anomaly_rate=float(scored["is_anomaly"].mean()),
+        score_stats=stats,
+    )
+    paths = prepare_run_dir(cfg.data_dir, run_id)
+    paths.scored_csv.write_bytes(scored.to_csv(index=False).encode("utf-8"))
+    storage.add_artifact(run_id=run_id, kind="scored_csv", path=str(paths.scored_csv))
+
+    st.subheader("Results")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric("Rows", f"{len(scored):,}")
+    with c2:
+        st.metric("Anomalies", f"{int(scored['is_anomaly'].sum()):,}")
+    with c3:
+        st.metric("Anomaly %", f"{(100.0 * scored['is_anomaly'].mean()):.2f}%")
+    with c4:
+        st.metric("Model", result.model_name)
+
+    left, right = st.columns([1.2, 1])
+
+    with left:
+        st.markdown("**Top anomalies (lowest scores)**")
+        anomalies = scored[scored["is_anomaly"]].sort_values("anomaly_score", ascending=True)
+        st.dataframe(anomalies.head(int(max_rows)), use_container_width=True)
+        st.caption(f"Saved as run id **{run_id}** (dataset hash `{fp[:12]}…`).")
+
+        st.download_button(
+            "Download scored CSV",
+            data=scored.to_csv(index=False).encode("utf-8"),
+            file_name="scored_ot_traffic.csv",
+            mime="text/csv",
+        )
+
+    with right:
+        st.markdown("**Score distribution**")
+        fig = px.histogram(scored, x="anomaly_score", color="classification", nbins=40)
+        fig.update_layout(margin=dict(l=10, r=10, t=10, b=10), height=320, legend_title_text="")
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.markdown("**Top talkers (src_ip)**")
+        top_src = (
+            scored.groupby("src_ip", dropna=False)
+            .size()
+            .sort_values(ascending=False)
+            .head(15)
+            .reset_index(name="count")
+        )
+        fig2 = px.bar(top_src, x="src_ip", y="count")
+        fig2.update_layout(margin=dict(l=10, r=10, t=10, b=10), height=320)
+        st.plotly_chart(fig2, use_container_width=True)
+
+        if "packet_size" in scored.columns:
+            st.markdown("**Packet size vs score (sample)**")
+            sample = scored.sample(n=min(2000, len(scored)), random_state=0)
+            fig3 = px.scatter(
+                sample,
+                x="packet_size",
+                y="anomaly_score",
+                color="classification",
+                hover_data=[c for c in ["timestamp", "src_ip", "dst_ip", "dst_port", "protocol"] if c in sample.columns],
+            )
+            fig3.update_layout(margin=dict(l=10, r=10, t=10, b=10), height=320, legend_title_text="")
+            st.plotly_chart(fig3, use_container_width=True)
+
+    with st.expander("Feature matrix (debug)"):
+        st.write("Numeric features used by the model:")
+        st.dataframe(X.head(20), use_container_width=True)
+
+    with st.expander("About the threshold"):
+        st.write(
+            {
+                "model": result.model_name,
+                "threshold": result.threshold,
+                "note": "Rows at/below threshold are labeled anomalous (percentile cut based on configured rate).",
+            }
+        )
+
+
+if __name__ == "__main__":
+    main()
+
